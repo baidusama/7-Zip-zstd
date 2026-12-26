@@ -1,0 +1,106 @@
+
+name: Build Win
+on: [workflow_dispatch]
+
+jobs:
+
+  windows:
+
+    strategy:
+      matrix:
+        arch: [x64]
+        darkmode: ['']
+        include:
+          - arch: x64
+            #is_arm: false
+            runner: windows-2025-vs2026
+            subsys: "5.02"
+            platform: "x64"
+
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Add msbuild to PATH
+        uses: microsoft/setup-msbuild@v3 # nosonar
+        with:
+          msbuild-architecture: ${{ matrix.arch }}
+
+      - name: Find vcvarsall path
+        # init Developer Command Prompt at compile phase:
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`vswhere -latest -property installationPath`) do (
+            echo VCVARSALL_PATH=%%i\VC\Auxiliary\Build\vcvarsall.bat >> %GITHUB_ENV%
+          )
+
+      - name: Pre-requirements
+        shell: cmd
+        run: |
+          @if "${{matrix.darkmode}}" == "darkmode" (
+            @if exist DarkMode\lib\src (
+              @echo use DarkMode/lib
+            ) else (
+              @echo checkout darkmodelib module ...
+              git submodule update --init --recursive DarkMode/lib
+              if %errorlevel% neq 0 (
+                @echo checkout module failed, clone ...
+                git clone https://github.com/ozone10/darkmodelib.git DarkMode/lib
+              )
+            )
+          )
+
+      - name: Compiling ${{ matrix.arch }}
+        shell: cmd
+        run: |
+          :: fallback to VS2022 for arm64 due to bug in VS2026
+          if not "${{ matrix.arch }}" == "arm64" (
+            call "%VCVARSALL_PATH%" ${{ matrix.arch }}
+          ) else (
+            echo [INFO] ARM64 target detected. Forcing Visual Studio 2022 toolset workaround...
+            call "%VCVARSALL_PATH%" ${{ matrix.arch }} -vcvars_ver=14.4
+          )
+          set WDIR=%cd%
+          set PLATFORM=${{matrix.platform}}
+          set SUBSYS=${{matrix.subsys}}
+          set ROOT=%cd%\CPP\7zip
+          set OUTDIR=%WDIR%\build\bin-%PLATFORM%
+          @if "${{matrix.darkmode}}" == "darkmode" (
+            if "${{matrix.subsys}}" lss "6.00" set SUBSYS=6.00
+            set ZIP7_DARKMODE=1
+          ) else (
+            set OUTDIR=%OUTDIR%-ndm
+            set ZIP7_DARKMODE=0
+          )
+          set LFLAGS=/SUBSYSTEM:WINDOWS,%SUBSYS%
+          set ERRFILE=
+          set STOP_ON_ERROR=1
+
+          echo "********"
+          echo "Working Dir: %WDIR%"
+          echo "Platform:    %PLATFORM%"
+          echo "SUBSYS:      %SUBSYS%"
+
+          @echo off
+
+          call CPP\build-it.cmd -no-init
+          IF %errorlevel% NEQ 0 EXIT 1
+
+          REM Will be by the do-release action
+          copy %WDIR%\.github\workflows\do-release.cmd %WDIR%\build\do-release.cmd
+
+      - name: Test
+        shell: cmd
+        run: |
+          set PLATFORM=${{matrix.platform}}
+          set OUTDIR=build\bin-%PLATFORM%
+          if "${{matrix.darkmode}}" == "" set OUTDIR=%OUTDIR%-ndm
+          set Z7_PATH=%OUTDIR%\7z.exe
+          tclsh tests\7z-test.tcl -verbose tsem
+
+      - name: Upload a Build Artifact
+        uses: actions/upload-artifact@v6
+        with:
+          path: ${{ github.workspace }}\build\**\*
+          name: binary-${{ matrix.arch }}-${{ matrix.darkmode }}
